@@ -2,7 +2,10 @@
 
 from datetime import date
 from decimal import Decimal
-from core.models import Invoice, PurchaseOrder, GoodsReceipt, LineItem, IngestionSource
+from core.models import (
+    Invoice, PurchaseOrder, GoodsReceipt, LineItem, IngestionSource, InvoiceStatus,
+    MatchStatus, VendorInfo,
+)
 from agents.three_way_match_agent import run_three_way_match_agent
 
 
@@ -77,6 +80,79 @@ def test_po_not_found():
     result = run_three_way_match_agent(invoice, po=None, receipt=None)
     assert result.match_status.value == "po_not_found", f"Expected po_not_found, got: {result.match_status}"
     print("PASS: PO not found handled correctly")
+
+
+def _row(number, description, qty, po_line=None):
+    return LineItem(
+        line_number=number, description=description, quantity=Decimal(qty),
+        unit_price=Decimal("100"), total=Decimal(qty) * 100, po_line_number=po_line,
+    )
+
+
+def _match(billed, ordered, delivered):
+    total = Decimal("600")
+    invoice = _make_invoice("INV-1", total, "PO-1")
+    invoice.vendor = VendorInfo(vendor_name="Acme Corp")
+    po = _make_po("PO-1", "Acme Corp", total)
+    receipt = _make_receipt("GR-1", "PO-1", total)
+    invoice.line_items = billed
+    po.line_items = ordered
+    receipt.line_items = delivered
+    return run_three_way_match_agent(invoice, po, receipt)
+
+
+def test_missing_receipt_line_is_a_failed_check():
+    order = [_row(1, "Pump", 2), _row(2, "Valve", 4)]
+    result = _match(order, order, order[:1])
+    assert result.match_status == MatchStatus.PARTIAL_MATCH
+    assert result.status == InvoiceStatus.PARTIAL_MATCH
+    assert any(d.field == "line_2.quantity" and not d.within_tolerance
+               and d.receipt_value is None for d in result.match_details)
+
+
+def test_matching_row_number_and_amount_do_not_prove_item_identity():
+    order = [_row(1, "Pump", 6)]
+    other = [_row(1, "Valve", 6)]
+    assert _match(other, order, order).match_status == MatchStatus.PARTIAL_MATCH
+    assert _match(order, order, other).match_status == MatchStatus.PARTIAL_MATCH
+    assert _match(order, [], order).match_status == MatchStatus.PARTIAL_MATCH
+
+
+def test_explicit_po_line_is_authoritative():
+    order = [_row(1, "Pump", 2), _row(2, "Pump", 4)]
+    invoice = [_row(2, "Pump", 2, 1), _row(1, "Pump", 4, 2)]
+    receipt = [_row(6, "Pump", 2, 1), _row(7, "Pump", 4, 2)]
+    assert _match(invoice, order, receipt).match_status == MatchStatus.FULL_MATCH
+    invoice[0].po_line_number = 99
+    assert _match(invoice, order, receipt).match_status == MatchStatus.PARTIAL_MATCH
+
+
+def test_only_fall_back_to_unambiguous_descriptions():
+    order = [_row(1, "Water pump", 6)]
+    billed = [_row(5, " WATER  Pump ", 6)]
+    assert _match(billed, order, order).match_status == MatchStatus.FULL_MATCH
+    ambiguous = [_row(1, "Water pump", 2), _row(2, "Water pump", 4)]
+    assert _match(billed, ambiguous, ambiguous).match_status == MatchStatus.PARTIAL_MATCH
+
+
+def test_split_invoice_and_receipt_quantities_are_counted_once():
+    order = [_row(1, "Pump", 6)]
+    billed = [_row(1, "Pump", 3), _row(2, "Pump", 3)]
+    received = [_row(1, "Pump", 2), _row(2, "Pump", 4)]
+    assert _match(billed, order, received).match_status == MatchStatus.FULL_MATCH
+    short = [_row(1, "Pump", 3)]
+    assert _match(billed, order, short).match_status == MatchStatus.PARTIAL_MATCH
+
+
+def test_split_invoice_does_not_hide_offsetting_price_changes():
+    order = [_row(1, "Pump", 6)]
+    billed = [_row(1, "Pump", 3), _row(2, "Pump", 3)]
+    for line, price in zip(billed, (Decimal("90"), Decimal("110"))):
+        line.unit_price = price
+        line.total = price * line.quantity
+    result = _match(billed, order, order)
+    assert result.match_status == MatchStatus.PARTIAL_MATCH
+    assert sum(not d.within_tolerance for d in result.match_details) == 2
 
 
 if __name__ == "__main__":

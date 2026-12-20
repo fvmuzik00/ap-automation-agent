@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from decimal import Decimal
 from typing import Optional
 
@@ -114,85 +115,100 @@ def _match_header(
 
 # ─── Line-Level Match ─────────────────────────────────────────────────────────
 
+def _description(line: LineItem) -> str:
+    return " ".join(line.description.casefold().split())
+
+
 def _match_line_items(
     invoice: Invoice,
     po: PurchaseOrder,
     receipt: GoodsReceipt,
     tolerance_pct: Decimal,
 ) -> list[MatchDetail]:
-    """
-    Compare invoice line items against PO lines and receipt lines.
-    Matches by line number when available, falls back to description.
-    Checks: quantity, unit price, and line total.
-    """
+    """Resolve each row to a PO line before comparing quantities and prices."""
     details: list[MatchDetail] = []
-
     if not invoice.line_items:
-        logger.info(
-            "No line items to match",
-            invoice_id=str(invoice.id),
-        )
+        logger.info("No line items to match", invoice_id=str(invoice.id))
         return details
 
-    # Build PO and receipt lookup maps by line number
-    po_lines: dict[int, LineItem] = {
-        item.line_number: item for item in po.line_items
-    }
-    receipt_lines: dict[int, LineItem] = {
-        item.line_number: item for item in receipt.line_items
-    }
+    by_number: dict[int, list[LineItem]] = defaultdict(list)
+    by_description: dict[str, list[LineItem]] = defaultdict(list)
+    for line in po.line_items:
+        by_number[line.line_number].append(line)
+        by_description[_description(line)].append(line)
 
-    for inv_line in invoice.line_items:
-        ln = inv_line.line_number
+    def resolve(line: LineItem) -> Optional[LineItem]:
+        # Document-local row numbers can differ. An explicit PO reference
+        # must agree with the item and must never fall back to another line.
+        description = _description(line)
+        if not description:
+            return None
+        ref = line.po_line_number
+        candidates = by_number.get(ref if ref is not None else line.line_number, [])
+        if len(candidates) == 1 and _description(candidates[0]) == description:
+            return candidates[0]
+        if ref is None and len(by_description[description]) == 1:
+            candidate = by_description[description][0]
+            if len(by_number[candidate.line_number]) == 1:
+                return candidate
+        return None
 
-        po_line = po_lines.get(ln)
-        receipt_line = receipt_lines.get(ln)
+    received: dict[int, Decimal] = defaultdict(Decimal)
+    for line in receipt.line_items:
+        order_line = resolve(line)
+        if order_line is not None:
+            received[order_line.line_number] += line.quantity
 
-        # Quantity: compare invoice vs receipt (what was actually delivered)
-        if receipt_line is not None:
-            qty_within, qty_variance = _within_tolerance(
-                inv_line.quantity, receipt_line.quantity, tolerance_pct
-            )
-            details.append(
-                MatchDetail(
-                    field=f"line_{ln}.quantity",
-                    invoice_value=str(inv_line.quantity),
-                    po_value=str(po_line.quantity) if po_line else None,
-                    receipt_value=str(receipt_line.quantity),
-                    within_tolerance=qty_within,
-                    variance_percent=qty_variance,
-                )
-            )
+    billed: dict[int, list[LineItem]] = defaultdict(list)
+    for line in invoice.line_items:
+        order_line = resolve(line)
+        if order_line is None:
+            details.append(MatchDetail(
+                field=f"line_{line.line_number}.po_line",
+                invoice_value=line.description,
+                within_tolerance=False,
+            ))
+            continue
 
-        # Unit price: compare invoice vs PO (agreed price)
-        if po_line is not None:
-            price_within, price_variance = _within_tolerance(
-                inv_line.unit_price, po_line.unit_price, tolerance_pct
-            )
-            details.append(
-                MatchDetail(
-                    field=f"line_{ln}.unit_price",
-                    invoice_value=str(inv_line.unit_price),
-                    po_value=str(po_line.unit_price),
-                    within_tolerance=price_within,
-                    variance_percent=price_variance,
-                )
-            )
+        billed[order_line.line_number].append(line)
+        within, variance = _within_tolerance(
+            line.unit_price, order_line.unit_price, tolerance_pct
+        )
+        details.append(MatchDetail(
+            field=f"line_{line.line_number}.unit_price",
+            invoice_value=str(line.unit_price),
+            po_value=str(order_line.unit_price),
+            within_tolerance=within,
+            variance_percent=variance,
+        ))
 
-        # Line total: compare invoice vs PO
-        if po_line is not None:
-            total_within, total_variance = _within_tolerance(
-                inv_line.total, po_line.total, tolerance_pct
-            )
-            details.append(
-                MatchDetail(
-                    field=f"line_{ln}.total",
-                    invoice_value=str(inv_line.total),
-                    po_value=str(po_line.total),
-                    within_tolerance=total_within,
-                    variance_percent=total_variance,
-                )
-            )
+    # Share the received quantity and PO total across all rows for this line.
+    for number, lines in billed.items():
+        order_line = by_number[number][0]
+        quantity = sum((line.quantity for line in lines), Decimal("0"))
+        total = sum((line.total for line in lines), Decimal("0"))
+        receipt_qty = received.get(number)
+        if receipt_qty is None:
+            within, variance = False, None
+        else:
+            within, variance = _within_tolerance(quantity, receipt_qty, tolerance_pct)
+        details.append(MatchDetail(
+            field=f"line_{number}.quantity",
+            invoice_value=str(quantity),
+            po_value=str(order_line.quantity),
+            receipt_value=str(receipt_qty) if receipt_qty is not None else None,
+            within_tolerance=within,
+            variance_percent=variance,
+        ))
+
+        within, variance = _within_tolerance(total, order_line.total, tolerance_pct)
+        details.append(MatchDetail(
+            field=f"line_{number}.total",
+            invoice_value=str(total),
+            po_value=str(order_line.total),
+            within_tolerance=within,
+            variance_percent=variance,
+        ))
 
     return details
 
